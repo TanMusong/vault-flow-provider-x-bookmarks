@@ -1,4 +1,4 @@
-import type { Page } from 'puppeteer-core';
+import type { Page, Response } from '@vault-flow/provider-api';
 
 export const BOOKMARKS_URL = 'https://x.com/i/history';
 
@@ -16,7 +16,7 @@ export async function extractQueryId(page: Page, detailUrl: string): Promise<{ q
   const queryId = await new Promise<string | null>((resolve) => {
     let found: string | null = null;
 
-    const handler = async (res: import('puppeteer-core').HTTPResponse) => {
+    const handler = async (res: Response) => {
       const url = res.url();
       if (!url.includes('twimg.com') || !url.includes('main.') || !url.endsWith('.js')) return;
       try {
@@ -53,7 +53,7 @@ export async function unbookmarkPage(page: Page, detailUrl: string): Promise<Unb
   await page.goto('https://x.com', { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
   await new Promise<void>(r => setTimeout(r, 1000));
 
-  const allCookies = await page.cookies('https://x.com').catch(() => []);
+  const allCookies = await page.context().cookies('https://x.com').catch(() => []);
   const ct0 = allCookies.find(c => c.name === 'ct0')?.value || '';
   if (!ct0) return { ok: false, reason: 'missing_csrf_token', detail: 'ct0 cookie not found on x.com' };
 

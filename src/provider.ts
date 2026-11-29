@@ -1,12 +1,7 @@
-import type { VaultProvider, ProviderContext, DownloadFile, ExecuteTaskResult, AddTaskResult, DeleteTaskResult, TaskErrorResult } from '@vault-flow/provider-api';
+import type { VaultProvider, ProviderContext, DownloadFile, ExecuteTaskResult, AddTaskResult, DeleteTaskResult, TaskErrorResult, Page, Response, BrowserContext } from '@vault-flow/provider-api';
 import { MediaType, FileStatus, DownloadStatus } from '@vault-flow/provider-api';
-import puppeteer from 'puppeteer-extra';
-import StealthPlugin from 'puppeteer-extra-plugin-stealth';
-import type { Browser, Page } from 'puppeteer-core';
 import { TwitterItem, TwitterApiResponse, parseApiResponse, getMediaUrls } from './api';
 import { BOOKMARKS_URL, UnbookmarkResult, unbookmarkPage } from './actions';
-
-puppeteer.use(StealthPlugin());
 
 function sanitizeDirName(name: string): string {
   return name
@@ -16,13 +11,15 @@ function sanitizeDirName(name: string): string {
     .trim() || 'unknown';
 }
 
+interface ParsedCookie { name: string; value: string; domain: string; path: string }
+
 export class XBookmarksProvider implements VaultProvider {
   constructor() {}
 
   private async checkLogin(ctx: ProviderContext, page: Page, timeout = 60000): Promise<{ username: string; userId: string }> {
     let username = '', userId = '';
     try {
-      await page.goto('https://x.com/home', { waitUntil: 'networkidle2', timeout });
+      await page.goto('https://x.com/home', { waitUntil: 'networkidle', timeout });
       for (let i = 0; i < 10; i++) {
         const result = await page.evaluate(() => {
           const btn = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
@@ -68,25 +65,27 @@ export class XBookmarksProvider implements VaultProvider {
     return { username, userId };
   }
 
-  private parseCookies(cookies: string, domain: string): { name: string; value: string; domain: string; path: string }[] {
+  private parseCookies(cookies: string, domain: string): ParsedCookie[] {
     return cookies.split(';').map(c => c.trim()).filter(Boolean).map(c => {
       const [name, ...rest] = c.split('=');
       return { name: name.trim(), value: rest.join('=').trim(), domain, path: '/' };
     }).filter(c => c.name && c.value);
   }
 
-  private async launchBrowser(ctx: ProviderContext, cookies?: string): Promise<{ browser: Browser; page: Page }> {
-    const cookieStr = cookies || (ctx.config.cookies as string) || '';
-    const browser = await puppeteer.launch({
-      executablePath: process.env.CHROME_PATH || '',
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
-    }) as Browser;
-    const puppeteerCookies = this.parseCookies(cookieStr, '.x.com');
-    if (puppeteerCookies.length > 0) await browser.setCookie(...puppeteerCookies);
-    const page = await browser.newPage();
-    await page.setViewport({ width: 1280, height: 800 });
-    return { browser, page };
+  /**
+   * Keep the context's cookie jar and config.cookies in sync.
+   * The context is the source of truth (persisted by the core); config.cookies
+   * is seeded on first use and re-imported when the user edits it manually.
+   */
+  private async syncCookies(ctx: ProviderContext, context: BrowserContext, cookieStr?: string): Promise<void> {
+    const cfgCookies = (cookieStr || (ctx.config.cookies as string) || '').trim();
+    const parsed = this.parseCookies(cfgCookies, '.x.com');
+    if (!cfgCookies || parsed.length === 0) return;
+    const marker = ((ctx.storage.get<string>('_cookies_sync')) || '').trim();
+    const existing = await context.cookies('https://x.com').catch(() => []);
+    if (cfgCookies !== marker || existing.length === 0) {
+      await context.addCookies(parsed);
+    }
   }
 
   private msg(locale: string, key: string, fallback: string): string {
@@ -120,7 +119,7 @@ export class XBookmarksProvider implements VaultProvider {
     const allItems: TwitterItem[] = [];
     const seenIds = new Set<string>();
 
-    const responseHandler = async (res: import('puppeteer-core').HTTPResponse) => {
+    const responseHandler = async (res: Response) => {
       const url = res.url();
       if (!url.includes('Bookmarks')) return;
       try {
@@ -142,7 +141,7 @@ export class XBookmarksProvider implements VaultProvider {
 
     page.on('response', responseHandler);
     try {
-      await page.goto(BOOKMARKS_URL, { waitUntil: 'networkidle2', timeout });
+      await page.goto(BOOKMARKS_URL, { waitUntil: 'networkidle', timeout });
       // Wait for initial items
       for (let i = 0; i < 15 && allItems.length === 0; i++) {
         await new Promise<void>(r => setTimeout(r, 1000));
@@ -169,14 +168,13 @@ export class XBookmarksProvider implements VaultProvider {
     const startTime = Date.now();
     console.log(`[twitter] executeTask: ${ctx.taskId}`);
 
-    let browser: Browser | null = null;
     let page: Page | null = null;
 
     try {
       const cookies = ctx.config.cookies as string | undefined;
-      const launched = await this.launchBrowser(ctx);
-      browser = launched.browser;
-      page = launched.page;
+      const context = await ctx.getBrowserContext(ctx.taskId);
+      await this.syncCookies(ctx, context);
+      page = await context.newPage();
 
       const { username } = await this.checkLogin(ctx, page);
       if (!username) {
@@ -186,8 +184,7 @@ export class XBookmarksProvider implements VaultProvider {
       ctx.addLog('info', `X login OK: ${username}`);
 
       const handleUnbookmark = async (item: TwitterItem) => {
-        const actionPage = await browser!.newPage();
-        await actionPage.setViewport({ width: 1280, height: 800 });
+        const actionPage = await context.newPage();
         let result: UnbookmarkResult = { ok: false, reason: 'unknown' };
         try {
           result = await unbookmarkPage(actionPage, item.detailUrl);
@@ -304,10 +301,11 @@ export class XBookmarksProvider implements VaultProvider {
 
       // Refresh cookies after task execution
       try {
-        const currentCookies = await browser!.cookies();
-        const cookieStr = currentCookies.map((c: any) => `${c.name}=${c.value}`).join('; ');
+        const currentCookies = await context.cookies();
+        const cookieStr = currentCookies.map(c => `${c.name}=${c.value}`).join('; ');
         if (cookieStr) {
           ctx.saveConfig({ ...ctx.config, cookies: cookieStr });
+          ctx.storage.set('_cookies_sync', cookieStr);
         }
       } catch (_e) { /* ignore cookie refresh errors */ }
 
@@ -323,12 +321,6 @@ export class XBookmarksProvider implements VaultProvider {
       return { state: 0, message: (err as Error).message, downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
     } finally {
       if (page) await page.close().catch(() => {});
-      if (browser) {
-        await Promise.race([
-          browser.close(),
-          new Promise<void>(r => setTimeout(() => { try { (browser as any).process()?.kill(); } catch {} r(); }, 10000)),
-        ]).catch(() => {});
-      }
     }
   }
 }
