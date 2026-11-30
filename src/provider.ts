@@ -91,6 +91,7 @@ export class XBookmarksProvider implements VaultProvider {
   private msg(locale: string, key: string, fallback: string): string {
     const messages: Record<string, Record<string, string>> = {
       'cookie_required': { 'zh-CN': '请填写 Cookie', 'zh-TW': '請填寫 Cookie', 'en-US': 'Cookie is required' },
+      'name_required': { 'zh-CN': '请填写任务名称', 'zh-TW': '請填寫任務名稱', 'en-US': 'Task name is required' },
       'login_failed': { 'zh-CN': 'X 登录检测失败，无法识别用户', 'zh-TW': 'X 登入偵測失敗，無法識別使用者', 'en-US': 'X login check failed - could not detect user' },
       'login_expired': { 'zh-CN': 'X 登录已过期', 'zh-TW': 'X 登入已過期', 'en-US': 'X login expired' },
     };
@@ -103,7 +104,10 @@ export class XBookmarksProvider implements VaultProvider {
     if (!cookies) {
       return { success: false, message: this.msg(ctx.locale, 'cookie_required', 'Cookie is required') };
     }
-    const taskName = (ctx.config.taskName as string) || `Task-${new Date().toISOString().slice(0, 10)}`;
+    const taskName = ((ctx.config.taskName as string) || '').trim();
+    if (!taskName) {
+      return { success: false, message: this.msg(ctx.locale, 'name_required', 'Task name is required') };
+    }
     return { success: true, name: taskName };
   }
 
