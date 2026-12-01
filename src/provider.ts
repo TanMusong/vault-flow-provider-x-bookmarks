@@ -1,5 +1,5 @@
-import type { VaultProvider, ProviderContext, DownloadFile, ExecuteTaskResult, AddTaskResult, DeleteTaskResult, TaskErrorResult, Page, Response, BrowserContext } from '@vault-flow/provider-api';
-import { MediaType, FileStatus, DownloadStatus } from '@vault-flow/provider-api';
+import type { VaultProvider, ProviderContext, DownloadFile, ExecuteTaskResult, AddTaskResult, DeleteTaskResult, TaskErrorResult, Page, Response } from '@vault-flow/provider-api';
+import { MediaType, FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
 import { TwitterItem, TwitterApiResponse, parseApiResponse, getMediaUrls } from './api';
 import { BOOKMARKS_URL, UnbookmarkResult, unbookmarkPage } from './actions';
 
@@ -11,8 +11,6 @@ function sanitizeDirName(name: string): string {
     .trim() || 'unknown';
 }
 
-interface ParsedCookie { name: string; value: string; domain: string; path: string }
-
 export class XBookmarksProvider implements VaultProvider {
   constructor() {}
 
@@ -20,6 +18,10 @@ export class XBookmarksProvider implements VaultProvider {
     let username = '', userId = '';
     try {
       await page.goto('https://x.com/home', { waitUntil: 'networkidle', timeout });
+      const currentUrl = page.url();
+      if (currentUrl.includes('/login') || currentUrl.includes('/i/flow/login') || currentUrl.includes('/i/jf/onboarding') || currentUrl.includes('mode=login')) {
+        return { username: '', userId: '' };
+      }
       for (let i = 0; i < 10; i++) {
         const result = await page.evaluate(() => {
           const btn = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
@@ -65,32 +67,9 @@ export class XBookmarksProvider implements VaultProvider {
     return { username, userId };
   }
 
-  private parseCookies(cookies: string, domain: string): ParsedCookie[] {
-    return cookies.split(';').map(c => c.trim()).filter(Boolean).map(c => {
-      const [name, ...rest] = c.split('=');
-      return { name: name.trim(), value: rest.join('=').trim(), domain, path: '/' };
-    }).filter(c => c.name && c.value);
-  }
-
-  /**
-   * Keep the context's cookie jar and config.cookies in sync.
-   * The context is the source of truth (persisted by the core); config.cookies
-   * is seeded on first use and re-imported when the user edits it manually.
-   */
-  private async syncCookies(ctx: ProviderContext, context: BrowserContext, cookieStr?: string): Promise<void> {
-    const cfgCookies = (cookieStr || (ctx.config.cookies as string) || '').trim();
-    const parsed = this.parseCookies(cfgCookies, '.x.com');
-    if (!cfgCookies || parsed.length === 0) return;
-    const marker = ((ctx.storage.get<string>('_cookies_sync')) || '').trim();
-    const existing = await context.cookies('https://x.com').catch(() => []);
-    if (cfgCookies !== marker || existing.length === 0) {
-      await context.addCookies(parsed);
-    }
-  }
-
   private msg(locale: string, key: string, fallback: string): string {
     const messages: Record<string, Record<string, string>> = {
-      'cookie_required': { 'zh-CN': '请填写 Cookie', 'zh-TW': '請填寫 Cookie', 'en-US': 'Cookie is required' },
+      'login_required': { 'zh-CN': '请先登录', 'zh-TW': '請先登入', 'en-US': 'Please log in first' },
       'name_required': { 'zh-CN': '请填写任务名称', 'zh-TW': '請填寫任務名稱', 'en-US': 'Task name is required' },
       'login_failed': { 'zh-CN': 'X 登录检测失败，无法识别用户', 'zh-TW': 'X 登入偵測失敗，無法識別使用者', 'en-US': 'X login check failed - could not detect user' },
       'login_expired': { 'zh-CN': 'X 登录已过期', 'zh-TW': 'X 登入已過期', 'en-US': 'X login expired' },
@@ -100,13 +79,19 @@ export class XBookmarksProvider implements VaultProvider {
   }
 
   async addTask(ctx: ProviderContext): Promise<AddTaskResult | TaskErrorResult> {
-    const cookies = ctx.config.cookies as string | undefined;
-    if (!cookies) {
-      return { success: false, message: this.msg(ctx.locale, 'cookie_required', 'Cookie is required') };
-    }
     const taskName = ((ctx.config.taskName as string) || '').trim();
     if (!taskName) {
       return { success: false, message: this.msg(ctx.locale, 'name_required', 'Task name is required') };
+    }
+    const context = await ctx.getBrowserContext(ctx.taskId);
+    const page = await context.newPage();
+    try {
+      const { username } = await this.checkLogin(ctx, page, 30000);
+      if (!username) {
+        return { success: false, message: this.msg(ctx.locale, 'login_required', 'Please log in first') };
+      }
+    } finally {
+      await page.close().catch(() => {});
     }
     return { success: true, name: taskName };
   }
@@ -175,15 +160,14 @@ export class XBookmarksProvider implements VaultProvider {
     let page: Page | null = null;
 
     try {
-      const cookies = ctx.config.cookies as string | undefined;
       const context = await ctx.getBrowserContext(ctx.taskId);
-      await this.syncCookies(ctx, context);
+      const cookieStr = (await context.cookies()).map(c => `${c.name}=${c.value}`).join('; ');
       page = await context.newPage();
 
       const { username } = await this.checkLogin(ctx, page);
       if (!username) {
         ctx.addLog('warn', 'X login expired - checkLogin returned empty username');
-        return { state: 2, message: this.msg(ctx.locale, 'login_expired', 'X login expired'), downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
+        return { state: TaskState.LoginExpired, message: this.msg(ctx.locale, 'login_expired', 'X login expired'), downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
       }
       ctx.addLog('info', `X login OK: ${username}`);
 
@@ -255,7 +239,7 @@ export class XBookmarksProvider implements VaultProvider {
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), 30000);
                 const resp = await fetch(url, {
-                  headers: { 'Cookie': cookies || '', 'Referer': 'https://x.com/' },
+                  headers: { 'Cookie': cookieStr, 'Referer': 'https://x.com/' },
                   signal: controller.signal,
                 });
                 clearTimeout(timeout);
@@ -303,18 +287,8 @@ export class XBookmarksProvider implements VaultProvider {
         ctx.emitTaskProgress(i + 1, items.length);
       }
 
-      // Refresh cookies after task execution
-      try {
-        const currentCookies = await context.cookies();
-        const cookieStr = currentCookies.map(c => `${c.name}=${c.value}`).join('; ');
-        if (cookieStr) {
-          ctx.saveConfig({ ...ctx.config, cookies: cookieStr });
-          ctx.storage.set('_cookies_sync', cookieStr);
-        }
-      } catch (_e) { /* ignore cookie refresh errors */ }
-
       return {
-        state: 1,
+        state: TaskState.Success,
         message: 'ok',
         downloaded, failed,
         total: downloaded + failed,
@@ -322,7 +296,7 @@ export class XBookmarksProvider implements VaultProvider {
       };
     } catch (err) {
       ctx.addLog('error', `X task error: ${(err as Error).message}`);
-      return { state: 0, message: (err as Error).message, downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
+      return { state: TaskState.Error, message: (err as Error).message, downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
     } finally {
       if (page) await page.close().catch(() => {});
     }
