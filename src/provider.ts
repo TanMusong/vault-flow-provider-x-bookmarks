@@ -17,7 +17,7 @@ export class XBookmarksProvider implements VaultProvider {
   private async checkLogin(ctx: ProviderContext, page: Page, timeout = 60000): Promise<{ username: string; userId: string }> {
     let username = '', userId = '';
     try {
-      await page.goto('https://x.com/home', { waitUntil: 'networkidle', timeout });
+      await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout });
       const currentUrl = page.url();
       if (currentUrl.includes('/login') || currentUrl.includes('/i/flow/login') || currentUrl.includes('/i/jf/onboarding') || currentUrl.includes('mode=login')) {
         return { username: '', userId: '' };
@@ -130,7 +130,7 @@ export class XBookmarksProvider implements VaultProvider {
 
     page.on('response', responseHandler);
     try {
-      await page.goto(BOOKMARKS_URL, { waitUntil: 'networkidle', timeout });
+      await page.goto(BOOKMARKS_URL, { waitUntil: 'domcontentloaded', timeout });
       // Wait for initial items
       for (let i = 0; i < 15 && allItems.length === 0; i++) {
         await new Promise<void>(r => setTimeout(r, 1000));
