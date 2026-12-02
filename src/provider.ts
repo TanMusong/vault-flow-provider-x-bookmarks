@@ -1,5 +1,5 @@
-import type { VaultProvider, ProviderContext, DownloadFile, ExecuteTaskResult, AddTaskResult, DeleteTaskResult, TaskErrorResult, Page, Response } from '@vault-flow/provider-api';
-import { MediaType, FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
+import type { VaultProvider, ProviderContext, ExecuteTaskResult, AddTaskResult, DeleteTaskResult, TaskErrorResult, Page, Response } from '@vault-flow/provider-api';
+import { TaskState } from '@vault-flow/provider-api';
 import { TwitterItem, TwitterApiResponse, parseApiResponse, getMediaUrls } from './api';
 import { BOOKMARKS_URL, UnbookmarkResult, unbookmarkPage } from './actions';
 
@@ -206,17 +206,16 @@ export class XBookmarksProvider implements VaultProvider {
         const mediaUrls = getMediaUrls(item);
         if (mediaUrls.length === 0) {
           ctx.addLog('info', `No media: ${item.id} (${item.authorId})`);
-          ctx.addDownloadRecord({
-            id: item.id, author: item.author, authorId: item.authorId, desc: item.desc,
-            state: DownloadStatus.Success, stateMessage: 'status.no_media',
-            files: [{ type: MediaType.Text, filename: 'status.no_media', url: '', fileSize: 0, fileExpectedSize: 0, fileStatus: FileStatus.Success }],
-            dataJson: { detailUrl: item.detailUrl, raw: item.raw }
+          await ctx.download({
+            postId: item.id, author: item.author, authorId: item.authorId, desc: item.desc,
+            files: [],
+            emptyOutcome: { success: true, message: 'status.no_media' },
+            dataJson: { detailUrl: item.detailUrl, raw: item.raw },
           });
           if (item.bookmarked) await handleUnbookmark(item);
           continue;
         }
         try {
-          const files: DownloadFile[] = [];
           const downloadPathTemplate = (ctx.config.downloadPath as string) || '{type}/{task}/{author_id}_{author}';
           const vars: Record<string, string> = {
             type: 'x', task: sanitizeDirName(ctx.config.taskName as string || 'default'),
@@ -224,78 +223,42 @@ export class XBookmarksProvider implements VaultProvider {
           };
           const userDir = ctx.path.join(ctx.downloadDir, downloadPathTemplate.replace(/\{(\w+)\}/g, (_, k) => vars[k] || k));
           if (!ctx.fs.existsSync(userDir)) ctx.fs.mkdirSync(userDir, { recursive: true });
-          for (const dl of mediaUrls) {
-            files.push({ type: dl.type, filename: dl.filename, url: dl.urls[0] || '', fileSize: 0, fileExpectedSize: 0, fileStatus: FileStatus.Downloading });
-          }
-          ctx.addDownloadRecord({
-            id: item.id, author: item.author, authorId: item.authorId, desc: item.desc,
-            state: DownloadStatus.Downloading, stateMessage: '',
-            files, dataJson: { detailUrl: item.detailUrl, raw: item.raw }
+
+          const unsubscribe = ctx.onDownloadEvent((ev) => {
+            if (ev.type === 'error') ctx.addLog('warn', `Download failed: ${ev.filename} — ${ev.message}`);
+            else if (ev.type === 'wait') ctx.addLog('info', `Download queued: ${ev.filename}`);
           });
-          await Promise.all(mediaUrls.map(async (dl, fi) => {
-            const dest = ctx.path.join(userDir, dl.filename);
-            for (const url of dl.urls) {
-              try {
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 30000);
-                const resp = await fetch(url, {
-                  headers: { 'Cookie': cookieStr, 'Referer': 'https://x.com/' },
-                  signal: controller.signal,
-                });
-                clearTimeout(timeout);
-                if (!resp.ok) {
-                  ctx.addLog('warn', `HTTP ${resp.status} for ${dl.filename}: ${url.slice(0, 80)}`);
-                  continue;
-                }
-                if (!resp.body) throw new Error('empty response body');
-                // Stream to disk chunk by chunk — buffering whole media files
-                // in memory OOM-killed the host process on small machines.
-                ctx.fs.writeFileSync(dest, new Uint8Array(0));
-                const reader = resp.body.getReader();
-                let received = 0;
-                for (; ;) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (value && value.length) {
-                    ctx.fs.appendFileSync(dest, value);
-                    received += value.length;
-                  }
-                }
-                files[fi].fileSize = received;
-                files[fi].fileExpectedSize = Number(resp.headers.get('content-length')) || received;
-                files[fi].url = url;
-                files[fi].fileStatus = FileStatus.Success;
-                ctx.updateDownloadRecord(item.id, { files });
-                return;
-              } catch (e) {
-                ctx.addLog('warn', `Download error for ${dl.filename}: ${(e as Error).message?.slice(0, 80)}`);
-                continue;
-              }
+          try {
+            // All transfers run in the core (bounded concurrency, retries and
+            // record writing) — this provider only describes what to download.
+            const result = await ctx.download({
+              postId: item.id,
+              author: item.author,
+              authorId: item.authorId,
+              desc: item.desc,
+              files: mediaUrls.map((dl) => ({
+                type: dl.type,
+                filename: dl.filename,
+                urls: dl.urls,
+                headers: { 'Cookie': cookieStr, 'Referer': 'https://x.com/' },
+                savePath: ctx.path.join(userDir, dl.filename),
+              })),
+              dataJson: { detailUrl: item.detailUrl, raw: item.raw },
+            });
+            if (result.success && result.files.length > 0) {
+              ctx.addLog('info', `Downloaded: ${item.author} (${item.authorId})/${item.id} | ${result.files.length} files`);
+              downloaded++;
+              if (item.bookmarked) await handleUnbookmark(item);
+            } else {
+              const failedFiles = result.files.filter(f => !f.success).map(f => `${f.filename}(${f.error || 'failed'})`).join(', ');
+              ctx.addLog('warn', `Partial download failed: ${item.id} (${item.authorId}) | failed files: ${failedFiles}`);
+              failed++;
             }
-            // Drop the partial file of a failed attempt.
-            ctx.fs.writeFileSync(dest, new Uint8Array(0));
-            files[fi].fileStatus = FileStatus.Failed;
-            ctx.updateDownloadRecord(item.id, { files });
-          }));
-          const allSuccess = files.length > 0 && files.every(f => f.fileStatus === FileStatus.Success);
-          if (allSuccess) {
-            ctx.updateDownloadRecord(item.id, { state: DownloadStatus.Success, stateMessage: '', files });
-            ctx.addLog('info', `Downloaded: ${item.author} (${item.authorId})/${item.id} | ${files.length} files`);
-            downloaded++;
-            if (item.bookmarked) await handleUnbookmark(item);
-          } else {
-            const failedFiles = files.filter(f => f.fileStatus !== FileStatus.Success).map(f => `${f.filename}(${f.fileStatus})`).join(', ');
-            ctx.updateDownloadRecord(item.id, { state: DownloadStatus.Failed, stateMessage: `partial: ${failedFiles}`, files });
-            ctx.addLog('warn', `Partial download failed: ${item.id} (${item.authorId}) | failed files: ${failedFiles}`);
-            failed++;
+          } finally {
+            unsubscribe();
           }
         } catch (err) {
           ctx.addLog('error', `Download error: ${item.id} - ${(err as Error).message}`);
-          ctx.addDownloadRecord({
-            id: item.id, author: item.author, authorId: item.authorId, desc: item.desc,
-            state: DownloadStatus.Failed, stateMessage: (err as Error).message.slice(0, 50),
-            files: [], dataJson: { detailUrl: item.detailUrl, raw: item.raw }
-          });
           failed++;
         }
         ctx.emitTaskProgress(i + 1, items.length);
