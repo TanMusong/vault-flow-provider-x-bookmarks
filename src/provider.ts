@@ -4,11 +4,11 @@ import { TwitterItem, TwitterApiResponse, parseApiResponse, getMediaUrls } from 
 import { BOOKMARKS_URL, UnbookmarkResult, unbookmarkPage } from './actions';
 
 function sanitizeDirName(name: string): string {
-  return name
+  const cleaned = name
     .replace(/[\\/:*?"<>|]/g, '_')
-    .replace(/\.+$/, '')
-    .replace(/\s+$/, '')
     .trim() || 'unknown';
+  // Filesystems cap name components (~255 bytes); names can be arbitrarily long.
+  return cleaned.slice(0, 60).replace(/\.+$/, '').replace(/\s+$/, '') || 'unknown';
 }
 
 export class XBookmarksProvider implements VaultProvider {
